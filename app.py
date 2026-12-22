@@ -1,0 +1,609 @@
+"""Enhancement of Low-Resolution Images Using Deep Learning.
+
+A classic, CPU-friendly Streamlit web application that performs genuine 4x
+single-image super-resolution using pretrained OpenCV DNN SuperRes models
+(LapSRN, EDSR, ESPCN, and FSRCNN).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Optional
+
+import streamlit as st
+
+from models import (
+    MODEL_REGISTRY,
+    download_model_weights,
+    is_model_downloaded,
+    load_superres_model,
+)
+from utils import (
+    MAX_FILE_SIZE_MB,
+    MAX_INPUT_DIMENSION,
+    MIN_INPUT_DIMENSION,
+    bicubic_upscale,
+    enhance_image,
+    format_file_size,
+    get_image_stats,
+    image_to_png_bytes,
+    validate_and_load_image,
+)
+
+SAMPLE_DIR = Path(__file__).resolve().parent / "sample_images"
+DEFAULT_MODEL_KEY = "lapsrn_x4"
+EDSR_SLOW_THRESHOLD_PX = 350
+
+
+# ---------------------------------------------------------------------------
+# Page configuration & classic academic styling
+# ---------------------------------------------------------------------------
+st.set_page_config(
+    page_title="Image Super-Resolution (4x) | Deep Learning",
+    page_icon="🔍",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+def inject_custom_css() -> None:
+    """Apply minimal, classic, professional CSS styling."""
+    st.markdown(
+        """
+        <style>
+            .block-container {
+                padding-top: 2rem;
+                padding-bottom: 2.5rem;
+                max-width: 1200px;
+            }
+            .app-header {
+                border-bottom: 2px solid #1f4e79;
+                padding-bottom: 0.9rem;
+                margin-bottom: 1.5rem;
+            }
+            .app-kicker {
+                font-size: 0.78rem;
+                font-weight: 600;
+                letter-spacing: 0.08em;
+                text-transform: uppercase;
+                color: #1f4e79;
+                margin-bottom: 0.25rem;
+            }
+            .app-title {
+                font-size: 2rem;
+                font-weight: 700;
+                color: #102a43;
+                margin: 0;
+                line-height: 1.2;
+            }
+            .app-subtitle {
+                font-size: 1rem;
+                color: #486581;
+                margin-top: 0.45rem;
+                margin-bottom: 0;
+            }
+            .info-card {
+                background-color: #ffffff;
+                border: 1px solid #d9e2ec;
+                border-radius: 6px;
+                padding: 1rem 1.15rem;
+                margin-top: 0.5rem;
+                margin-bottom: 1rem;
+            }
+            .metric-card {
+                background-color: #ffffff;
+                border: 1px solid #d9e2ec;
+                border-left: 4px solid #1f4e79;
+                border-radius: 4px;
+                padding: 0.75rem 1rem;
+            }
+            .metric-label {
+                font-size: 0.75rem;
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+                color: #627d98;
+                font-weight: 600;
+            }
+            .metric-value {
+                font-size: 1.25rem;
+                font-weight: 700;
+                color: #102a43;
+                margin-top: 0.15rem;
+            }
+            .metric-note {
+                font-size: 0.78rem;
+                color: #627d98;
+                margin-top: 0.1rem;
+            }
+            .image-panel-title {
+                font-size: 0.95rem;
+                font-weight: 700;
+                color: #102a43;
+                padding-bottom: 0.35rem;
+                border-bottom: 1px solid #d9e2ec;
+                margin-bottom: 0.6rem;
+            }
+            .footer-note {
+                margin-top: 2.5rem;
+                padding-top: 0.85rem;
+                border-top: 1px solid #d9e2ec;
+                font-size: 0.82rem;
+                color: #627d98;
+                text-align: center;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+@st.cache_resource(show_spinner=False)
+def get_cached_model(model_key: str):
+    """Cache the loaded OpenCV DNN SuperRes model across Streamlit reruns."""
+    return load_superres_model(model_key)
+
+
+def get_available_sample_images() -> list[Path]:
+    """List valid JPG/JPEG/PNG sample images bundled in sample_images/."""
+    if not SAMPLE_DIR.exists():
+        return []
+    supported = {".jpg", ".jpeg", ".png"}
+    return sorted(
+        path
+        for path in SAMPLE_DIR.iterdir()
+        if path.is_file() and path.suffix.lower() in supported
+    )
+
+
+def ensure_model_ready(model_key: str) -> bool:
+    """Download model weights with a live progress bar if not cached locally."""
+    if is_model_downloaded(model_key):
+        return True
+
+    config = MODEL_REGISTRY[model_key]
+    progress_bar = st.progress(0.0, text=f"Preparing {config.filename}...")
+    try:
+        def _on_progress(fraction: float, message: str) -> None:
+            progress_bar.progress(fraction, text=message)
+
+        download_model_weights(model_key, progress_callback=_on_progress)
+        progress_bar.empty()
+        return True
+    except Exception as exc:
+        progress_bar.empty()
+        st.error(str(exc))
+        return False
+
+
+def render_metric_card(label: str, value: str, note: str = "") -> None:
+    """Render a crisp bordered summary metric card."""
+    note_html = f'<div class="metric-note">{note}</div>' if note else ""
+    st.markdown(
+        f"""
+        <div class="metric-card">
+            <div class="metric-label">{label}</div>
+            <div class="metric-value">{value}</div>
+            {note_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_header() -> None:
+    """Display the classic project header."""
+    st.markdown(
+        """
+        <div class="app-header">
+            <div class="app-kicker">Final-Year Major Project &middot; Computer Vision &amp; Deep Learning</div>
+            <h1 class="app-title">Enhancement of Low-Resolution Images Using Deep Learning</h1>
+            <p class="app-subtitle">
+                Upload a low-resolution JPG, JPEG, or PNG image and upscale it by 4&times; using
+                genuine pretrained convolutional neural network models on CPU.
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_sidebar() -> tuple[str, bool, Optional[Path]]:
+    """Build the sidebar controls and return user selections."""
+    with st.sidebar:
+        st.header("Configuration")
+
+        model_keys = list(MODEL_REGISTRY.keys())
+        default_index = model_keys.index(DEFAULT_MODEL_KEY)
+        selected_model_key = st.selectbox(
+            "Pretrained Deep-Learning Model",
+            options=model_keys,
+            index=default_index,
+            format_func=lambda key: MODEL_REGISTRY[key].display_name,
+            help=(
+                "All models perform genuine 4x neural-network super-resolution "
+                "using OpenCV DNN SuperRes on CPU."
+            ),
+        )
+
+        config = MODEL_REGISTRY[selected_model_key]
+        downloaded = is_model_downloaded(selected_model_key)
+        status_text = "Downloaded locally" if downloaded else "Will auto-download on run"
+
+        st.markdown(
+            f"""
+            <div class="info-card">
+                <strong>Model Details</strong><br>
+                <span style="font-size:0.86rem; color:#334e68;">
+                <b>Paper:</b> {config.paper_ref}<br>
+                <b>Scale Factor:</b> {config.scale}&times;<br>
+                <b>Speed (CPU):</b> {config.speed_label}<br>
+                <b>Quality:</b> {config.quality_label}<br>
+                <b>Weights Size:</b> {config.approx_size_label}<br>
+                <b>Status:</b> {status_text}
+                </span>
+                <p style="font-size:0.83rem; color:#486581; margin:0.6rem 0 0 0;">
+                {config.description}
+                </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        show_bicubic = st.checkbox(
+            "Show bicubic baseline comparison",
+            value=False,
+            help=(
+                "Displays standard bicubic interpolation alongside the deep-learning "
+                "output for visual comparison. The downloaded image is always the "
+                "deep-learning result."
+            ),
+        )
+
+        st.divider()
+        st.subheader("Sample Images")
+        samples = get_available_sample_images()
+        selected_sample: Optional[Path] = None
+        if samples:
+            sample_options = [None] + samples
+            selected_sample = st.selectbox(
+                "Or try a bundled sample image",
+                options=sample_options,
+                index=0,
+                format_func=lambda path: "— None (use my upload) —" if path is None else path.name,
+                help="Useful for quick testing if you do not have a low-res image ready.",
+            )
+        else:
+            st.caption("No bundled images found in `sample_images/`.")
+
+        st.divider()
+        st.subheader("Input Guidelines")
+        st.caption(
+            f"- **Formats:** JPG, JPEG, PNG\n"
+            f"- **Max file size:** {MAX_FILE_SIZE_MB} MB\n"
+            f"- **Dimensions:** {MIN_INPUT_DIMENSION}×{MIN_INPUT_DIMENSION} px "
+            f"to {MAX_INPUT_DIMENSION}×{MAX_INPUT_DIMENSION} px\n"
+            f"- **Runtime:** CPU-only (first run downloads weights automatically)\n"
+            f"- **Tip:** For large images (> {EDSR_SLOW_THRESHOLD_PX} px), "
+            f"LapSRN, ESPCN, or FSRCNN run much faster than EDSR on CPU."
+        )
+
+    return selected_model_key, show_bicubic, selected_sample
+
+
+def render_model_comparison_expander() -> None:
+    """Display a concise technical table comparing the supported models."""
+    with st.expander("Technical Details: Supported 4x Super-Resolution Models"):
+        rows = [
+            {
+                "Model": cfg.display_name,
+                "Scale": f"{cfg.scale}x",
+                "Weight File": cfg.filename,
+                "Size": cfg.approx_size_label,
+                "CPU Speed": cfg.speed_label,
+                "Quality": cfg.quality_label,
+                "Reference": cfg.paper_ref,
+            }
+            for cfg in MODEL_REGISTRY.values()
+        ]
+        st.table(rows)
+        st.caption(
+            "Weights are sourced from official OpenCV DNN SuperRes repositories "
+            "(Saafke/EDSR_Tensorflow, Saafke/FSRCNN_Tensorflow, "
+            "fannymonori/TF-ESPCN, and fannymonori/TF-LapSRN). "
+            "No bicubic or bilinear resizing is used as the model."
+        )
+
+
+def main() -> None:
+    """Run the Streamlit application."""
+    inject_custom_css()
+    render_header()
+
+    selected_model_key, show_bicubic, selected_sample = render_sidebar()
+    model_config = MODEL_REGISTRY[selected_model_key]
+
+    st.subheader("1. Upload Low-Resolution Image")
+    uploaded_file = st.file_uploader(
+        "Choose a JPG, JPEG, or PNG image to enhance by 4x",
+        type=["jpg", "jpeg", "png"],
+        help=(
+            f"Supported formats: JPG, JPEG, PNG. Max size {MAX_FILE_SIZE_MB} MB. "
+            f"Allowed dimensions: {MIN_INPUT_DIMENSION}–{MAX_INPUT_DIMENSION} px per side."
+        ),
+    )
+
+    # Determine image source: user upload takes priority over sidebar sample
+    source_bytes: Optional[bytes] = None
+    source_name: Optional[str] = None
+    source_label: str = ""
+
+    if uploaded_file is not None:
+        source_bytes = uploaded_file.getvalue()
+        source_name = uploaded_file.name
+        source_label = "Uploaded image"
+    elif selected_sample is not None:
+        try:
+            source_bytes = selected_sample.read_bytes()
+            source_name = selected_sample.name
+            source_label = "Sample image"
+        except OSError as exc:
+            st.error(f"Could not read sample image '{selected_sample.name}': {exc}")
+            return
+
+    if source_bytes is None or source_name is None:
+        st.markdown(
+            """
+            <div class="info-card">
+                <strong>Getting Started</strong>
+                <ol style="margin:0.45rem 0 0.1rem 0; color:#334e68; font-size:0.93rem;">
+                    <li>Upload a low-resolution JPG, JPEG, or PNG image above (or pick a sample image from the sidebar).</li>
+                    <li>Select a pretrained 4&times; deep-learning model in the sidebar (default: <b>LapSRN</b>).</li>
+                    <li>Click <b>Enhance Image (4&times;)</b> to run super-resolution on CPU and download the PNG result.</li>
+                </ol>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        render_model_comparison_expander()
+        st.markdown(
+            '<div class="footer-note">Built with Python, Streamlit, OpenCV DNN SuperRes, '
+            "NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    # Validate and decode input image
+    try:
+        original_image = validate_and_load_image(source_bytes, source_name)
+    except ValueError as exc:
+        st.error(f"Input validation failed: {exc}")
+        render_model_comparison_expander()
+        return
+
+    orig_stats = get_image_stats(original_image)
+    input_size_str = format_file_size(len(source_bytes))
+    expected_w = orig_stats["width"] * model_config.scale
+    expected_h = orig_stats["height"] * model_config.scale
+
+    # Build a unique cache key for the current image + model combination
+    image_hash = hashlib.sha256(source_bytes).hexdigest()[:16]
+    run_key = f"{image_hash}:{selected_model_key}"
+
+    st.info(
+        f"**{source_label}:** `{source_name}` &nbsp;|&nbsp; "
+        f"**Input dimensions:** {orig_stats['dimensions_label']} ({orig_stats['mode']}, {input_size_str}) &nbsp;|&nbsp; "
+        f"**Target 4× output:** {expected_w} × {expected_h} px"
+    )
+
+    if selected_model_key == "edsr_x4" and max(orig_stats["width"], orig_stats["height"]) > EDSR_SLOW_THRESHOLD_PX:
+        st.warning(
+            f"**EDSR (4×)** is a deep residual network and may take a noticeable amount of time "
+            f"on CPU for a {orig_stats['dimensions_label']} image. For faster results, consider "
+            f"switching to **LapSRN (4×)**, **ESPCN (4×)**, or **FSRCNN (4×)** in the sidebar."
+        )
+
+    col_btn, col_note = st.columns([1.2, 3.8])
+    with col_btn:
+        enhance_clicked = st.button(
+            "Enhance Image (4×)",
+            type="primary",
+            width="stretch",
+        )
+    with col_note:
+        st.caption(
+            f"Selected model: **{model_config.display_name}** ({model_config.paper_ref}). "
+            "Inference measures neural-network execution time on CPU."
+        )
+
+    if enhance_clicked:
+        if ensure_model_ready(selected_model_key):
+            try:
+                with st.spinner(
+                    f"Loading {model_config.filename} and enhancing image (4×) on CPU..."
+                ):
+                    sr_model = get_cached_model(selected_model_key)
+                    enhanced_image, inference_seconds = enhance_image(
+                        original_image,
+                        sr_model,
+                        scale=model_config.scale,
+                    )
+                    png_bytes = image_to_png_bytes(enhanced_image)
+
+                st.session_state["last_result"] = {
+                    "run_key": run_key,
+                    "source_name": source_name,
+                    "model_name": model_config.display_name,
+                    "model_key": selected_model_key,
+                    "original_image": original_image,
+                    "enhanced_image": enhanced_image,
+                    "orig_stats": orig_stats,
+                    "enh_stats": get_image_stats(enhanced_image),
+                    "input_size_str": input_size_str,
+                    "output_png_bytes": png_bytes,
+                    "inference_seconds": inference_seconds,
+                }
+            except Exception as exc:
+                st.error(f"Enhancement failed: {exc}")
+                return
+
+    stored = st.session_state.get("last_result")
+    has_current_result = stored is not None and stored.get("run_key") == run_key
+
+    st.subheader("2. Results Comparison")
+
+    if has_current_result:
+        enh_image = stored["enhanced_image"]
+        enh_stats = stored["enh_stats"]
+        inference_seconds = stored["inference_seconds"]
+        output_png_bytes = stored["output_png_bytes"]
+        output_size_str = format_file_size(len(output_png_bytes))
+
+        # Summary metrics row
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            render_metric_card(
+                "Original Dimensions",
+                orig_stats["dimensions_label"],
+                f"{orig_stats['megapixels']:.2f} MP · {input_size_str}",
+            )
+        with m2:
+            render_metric_card(
+                "Enhanced Dimensions",
+                enh_stats["dimensions_label"],
+                f"{enh_stats['megapixels']:.2f} MP · {output_size_str}",
+            )
+        with m3:
+            render_metric_card(
+                "Scale Factor",
+                "4× (16× pixels)",
+                stored["model_name"].split("—")[0].strip(),
+            )
+        with m4:
+            render_metric_card(
+                "Inference Time",
+                f"{inference_seconds:.2f} s",
+                "CPU execution time",
+            )
+
+        st.markdown("<div style='height:0.9rem;'></div>", unsafe_allow_html=True)
+
+        # Side-by-side original and enhanced display
+        left_col, right_col = st.columns(2, gap="medium")
+        with left_col:
+            st.markdown(
+                '<div class="image-panel-title">Original Image (Low Resolution)</div>',
+                unsafe_allow_html=True,
+            )
+            st.image(
+                original_image,
+                caption=(
+                    f"Original: {orig_stats['dimensions_label']} | "
+                    f"Mode: {orig_stats['mode']} | Size: {input_size_str}"
+                ),
+                width="stretch",
+            )
+
+        with right_col:
+            st.markdown(
+                '<div class="image-panel-title">Enhanced Image (4× Deep Learning)</div>',
+                unsafe_allow_html=True,
+            )
+            st.image(
+                enh_image,
+                caption=(
+                    f"Enhanced: {enh_stats['dimensions_label']} | "
+                    f"Model: {stored['model_name']} | PNG Size: {output_size_str}"
+                ),
+                width="stretch",
+            )
+
+        # Optional classical bicubic comparison baseline
+        if show_bicubic:
+            st.markdown("<div style='height:0.75rem;'></div>", unsafe_allow_html=True)
+            with st.expander("Classical Baseline Comparison: Bicubic vs. Deep Learning", expanded=True):
+                bicubic_img = bicubic_upscale(original_image, scale=model_config.scale)
+                b_col, d_col = st.columns(2, gap="medium")
+                with b_col:
+                    st.image(
+                        bicubic_img,
+                        caption=f"Bicubic Interpolation Baseline ({enh_stats['dimensions_label']})",
+                        width="stretch",
+                    )
+                with d_col:
+                    st.image(
+                        enh_image,
+                        caption=f"Deep-Learning Output — {stored['model_name']}",
+                        width="stretch",
+                    )
+                st.caption(
+                    "Note: Bicubic interpolation is shown strictly as a traditional baseline "
+                    "to highlight differences against the neural-network model."
+                )
+
+        # Download button
+        st.markdown("<div style='height:0.75rem;'></div>", unsafe_allow_html=True)
+        stem = Path(source_name).stem
+        download_filename = f"{stem}_{selected_model_key}_enhanced.png"
+
+        st.download_button(
+            label="Download Enhanced Image (PNG)",
+            data=output_png_bytes,
+            file_name=download_filename,
+            mime="image/png",
+            type="primary",
+        )
+        st.success(
+            f"Enhancement complete in **{inference_seconds:.2f} seconds** — "
+            f"upscaled from **{orig_stats['dimensions_label']}** to "
+            f"**{enh_stats['dimensions_label']}** using **{stored['model_name']}**."
+        )
+    else:
+        # Preview uploaded image before enhancement is triggered
+        left_col, right_col = st.columns(2, gap="medium")
+        with left_col:
+            st.markdown(
+                '<div class="image-panel-title">Original Image (Low Resolution)</div>',
+                unsafe_allow_html=True,
+            )
+            st.image(
+                original_image,
+                caption=(
+                    f"Original: {orig_stats['dimensions_label']} | "
+                    f"Mode: {orig_stats['mode']} | Size: {input_size_str}"
+                ),
+                width="stretch",
+            )
+        with right_col:
+            st.markdown(
+                '<div class="image-panel-title">Enhanced Image (4× Deep Learning)</div>',
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f"""
+                <div class="info-card" style="min-height:220px; display:flex; align-items:center; justify-content:center; text-align:center;">
+                    <div>
+                        <p style="font-weight:600; color:#102a43; margin-bottom:0.3rem;">
+                            Ready to enhance by 4&times;
+                        </p>
+                        <p style="color:#627d98; font-size:0.9rem; margin:0;">
+                            Click <b>Enhance Image (4&times;)</b> above to generate a
+                            <b>{expected_w} &times; {expected_h} px</b> image using
+                            <b>{model_config.display_name}</b>.
+                        </p>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    render_model_comparison_expander()
+    st.markdown(
+        '<div class="footer-note">Built with Python, Streamlit, OpenCV DNN SuperRes, '
+        "NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
+        unsafe_allow_html=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
