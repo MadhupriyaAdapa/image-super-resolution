@@ -1,5 +1,6 @@
-"""Image validation, preprocessing, super-resolution inference, and export helpers."""
+"""Image validation, preprocessing, super-resolution, face restoration, and export helpers."""
 
+from .face_restore import restore_faces_gfpgan
 from .image_utils import (
     ALLOWED_EXTENSIONS,
     MAX_FILE_SIZE_MB,
@@ -25,5 +26,6 @@ __all__ = [
     "get_image_stats",
     "image_to_png_bytes",
     "measure_sharpness",
+    "restore_faces_gfpgan",
     "validate_and_load_image",
 ]

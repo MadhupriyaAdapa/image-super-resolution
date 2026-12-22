@@ -1,7 +1,8 @@
 """Enhancement of Low-Resolution Images Using Deep Learning.
 
 A classic, CPU-friendly Streamlit web application that performs genuine 4x
-single-image super-resolution using:
+single-image super-resolution and optional HD face restoration using:
+- Real-ESRGAN x4plus + GFPGAN v1.4 + YuNet (two-stage studio-grade pipeline)
 - Real-ESRGAN ONNX models (blind real-world SR that removes blur & artifacts)
 - OpenCV DNN SuperRes CNN models (LapSRN, EDSR, ESPCN, FSRCNN baselines)
 """
@@ -9,6 +10,7 @@ single-image super-resolution using:
 from __future__ import annotations
 
 import hashlib
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -17,7 +19,9 @@ import streamlit as st
 from models import (
     MODEL_REGISTRY,
     download_model_weights,
+    get_aux_path,
     is_model_downloaded,
+    load_gfpgan_session,
     load_superres_model,
 )
 from utils import (
@@ -30,11 +34,12 @@ from utils import (
     get_image_stats,
     image_to_png_bytes,
     measure_sharpness,
+    restore_faces_gfpgan,
     validate_and_load_image,
 )
 
 SAMPLE_DIR = Path(__file__).resolve().parent / "sample_images"
-DEFAULT_MODEL_KEY = "realesrgan_x4plus"
+DEFAULT_MODEL_KEY = "realesrgan_gfpgan_x4"
 HEAVY_MODEL_WARN_PX = 384
 
 
@@ -146,6 +151,12 @@ def get_cached_model(model_key: str):
     return load_superres_model(model_key)
 
 
+@st.cache_resource(show_spinner=False)
+def get_cached_gfpgan():
+    """Cache the loaded GFPGAN v1.4 ONNX face-restoration model across reruns."""
+    return load_gfpgan_session()
+
+
 def get_available_sample_images() -> list[Path]:
     """List valid JPG/JPEG/PNG sample images bundled in sample_images/."""
     if not SAMPLE_DIR.exists():
@@ -202,7 +213,7 @@ def render_header() -> None:
             <h1 class="app-title">Enhancement of Low-Resolution Images Using Deep Learning</h1>
             <p class="app-subtitle">
                 Upload a low-resolution or blurry JPG, JPEG, or PNG image and restore it by
-                4&times; using genuine pretrained deep-learning models (Real-ESRGAN &amp; classic CNNs) on CPU.
+                4&times; using genuine pretrained deep-learning models (Real-ESRGAN + GFPGAN v1.4) on CPU.
             </p>
         </div>
         """,
@@ -210,7 +221,7 @@ def render_header() -> None:
     )
 
 
-def render_sidebar() -> tuple[str, bool, Optional[Path]]:
+def render_sidebar() -> tuple[str, float, bool, Optional[Path]]:
     """Build the sidebar controls and return user selections."""
     with st.sidebar:
         st.header("Configuration")
@@ -223,16 +234,34 @@ def render_sidebar() -> tuple[str, bool, Optional[Path]]:
             index=default_index,
             format_func=lambda key: MODEL_REGISTRY[key].display_name,
             help=(
-                "For blurry, compressed, or real-world photos, use Real-ESRGAN x4plus "
-                "(best clarity) or Real-ESRGAN General x4v3 (fast). Classic CNN models "
-                "(LapSRN, EDSR, ESPCN, FSRCNN) work best on clean, unblurred inputs."
+                "For blurry portraits & photos, use Real-ESRGAN x4plus + GFPGAN v1.4 "
+                "(Ultra HD). For non-face images or lighter cloud deployments, choose "
+                "Real-ESRGAN x4plus or General x4v3."
             ),
         )
 
         config = MODEL_REGISTRY[selected_model_key]
+        face_strength = 0.90
+        if config.backend == "onnx_gfpgan":
+            face_strength = st.slider(
+                "Face Restoration Strength (GFPGAN)",
+                min_value=0.50,
+                max_value=1.00,
+                value=0.90,
+                step=0.05,
+                help=(
+                    "Controls how strongly GFPGAN v1.4's restored HD face is blended "
+                    "over the Real-ESRGAN x4plus base. Lower values preserve more original softness."
+                ),
+            )
+
         downloaded = is_model_downloaded(selected_model_key)
         status_text = "Downloaded locally" if downloaded else "Will auto-download on run"
-        runtime_label = "ONNX Runtime (CPU)" if config.backend == "onnx" else "OpenCV DNN (CPU)"
+        runtime_label = (
+            "ONNX Runtime + YuNet (CPU)"
+            if config.backend == "onnx_gfpgan"
+            else ("ONNX Runtime (CPU)" if config.backend == "onnx" else "OpenCV DNN (CPU)")
+        )
 
         st.markdown(
             f"""
@@ -289,13 +318,12 @@ def render_sidebar() -> tuple[str, bool, Optional[Path]]:
             f"- **Max file size:** {MAX_FILE_SIZE_MB} MB\n"
             f"- **Dimensions:** {MIN_INPUT_DIMENSION}×{MIN_INPUT_DIMENSION} px "
             f"to {MAX_INPUT_DIMENSION}×{MAX_INPUT_DIMENSION} px\n"
-            f"- **Blurry photos?** Choose **Real-ESRGAN x4plus** (default) for crisp edges "
-            f"or **Real-ESRGAN General x4v3** for fast enhancement.\n"
-            f"- **Large images (> {HEAVY_MODEL_WARN_PX} px):** ONNX tiling runs automatically "
-            f"to keep CPU memory safe."
+            f"- **Blurry portraits?** Keep **Real-ESRGAN + GFPGAN v1.4** selected.\n"
+            f"- **Streamlit Cloud free tier:** Switch to **Real-ESRGAN x4plus** (64 MB) "
+            f"or **General x4v3** (4.6 MB) if RAM is limited."
         )
 
-    return selected_model_key, show_bicubic, selected_sample
+    return selected_model_key, face_strength, show_bicubic, selected_sample
 
 
 def render_model_comparison_expander() -> None:
@@ -305,8 +333,11 @@ def render_model_comparison_expander() -> None:
             {
                 "Model": cfg.display_name,
                 "Category": cfg.category,
-                "Backend": "ONNX Runtime" if cfg.backend == "onnx" else "OpenCV DNN",
-                "Weight File": cfg.filename,
+                "Backend": (
+                    "ONNX + YuNet"
+                    if cfg.backend == "onnx_gfpgan"
+                    else ("ONNX Runtime" if cfg.backend == "onnx" else "OpenCV DNN")
+                ),
                 "Size": cfg.approx_size_label,
                 "CPU Speed": cfg.speed_label,
                 "Quality": cfg.quality_label,
@@ -316,11 +347,10 @@ def render_model_comparison_expander() -> None:
         ]
         st.table(rows)
         st.caption(
-            "Why does Real-ESRGAN look much clearer than LapSRN/EDSR on blurry photos? "
-            "Classic CNN models (LapSRN, EDSR, ESPCN, FSRCNN) were trained only on clean, "
-            "bicubic-downsampled images using pixel L1/L2 loss, so they preserve existing blur. "
-            "Real-ESRGAN was trained with realistic blur, noise, and JPEG degradation plus "
-            "perceptual GAN loss to reconstruct sharp edges and clean textures."
+            "Pipeline explanation: Classic CNNs (LapSRN, EDSR, ESPCN, FSRCNN) preserve blur on "
+            "real-world photos because they were trained on clean bicubic pairs. Real-ESRGAN x4plus "
+            "removes general blur/JPEG noise and sharpens edges. Adding GFPGAN v1.4 restores "
+            "photorealistic eyes, eyelashes, eyebrows, lips, and skin detail on detected faces."
         )
 
 
@@ -329,7 +359,7 @@ def main() -> None:
     inject_custom_css()
     render_header()
 
-    selected_model_key, show_bicubic, selected_sample = render_sidebar()
+    selected_model_key, face_strength, show_bicubic, selected_sample = render_sidebar()
     model_config = MODEL_REGISTRY[selected_model_key]
 
     st.subheader("1. Upload Low-Resolution Image")
@@ -366,8 +396,8 @@ def main() -> None:
                 <strong>Getting Started</strong>
                 <ol style="margin:0.45rem 0 0.1rem 0; color:#334e68; font-size:0.93rem;">
                     <li>Upload a low-resolution JPG, JPEG, or PNG image above (or pick a sample image from the sidebar).</li>
-                    <li>Keep <b>Real-ESRGAN x4plus</b> selected for maximum clarity on blurry photos, or switch models in the sidebar.</li>
-                    <li>Click <b>Enhance Image (4&times;)</b> to run super-resolution on CPU and download the PNG result.</li>
+                    <li>Keep <b>Real-ESRGAN x4plus + GFPGAN v1.4</b> selected for Ultra HD portraits &amp; photos.</li>
+                    <li>Click <b>Enhance Image (4&times;)</b> to run enhancement on CPU and download the PNG result.</li>
                 </ol>
             </div>
             """,
@@ -375,8 +405,9 @@ def main() -> None:
         )
         render_model_comparison_expander()
         st.markdown(
-            '<div class="footer-note">Built with Python, Streamlit, ONNX Runtime (Real-ESRGAN), '
-            "OpenCV DNN SuperRes, NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
+            '<div class="footer-note">Built with Python, Streamlit, ONNX Runtime '
+            "(Real-ESRGAN &amp; GFPGAN v1.4), OpenCV, NumPy, and Pillow &middot; "
+            "Genuine 4&times; Deep-Learning CPU Inference</div>",
             unsafe_allow_html=True,
         )
         return
@@ -394,7 +425,8 @@ def main() -> None:
     expected_h = orig_stats["height"] * model_config.scale
 
     image_hash = hashlib.sha256(source_bytes).hexdigest()[:16]
-    run_key = f"{image_hash}:{selected_model_key}"
+    strength_tag = f":{face_strength:.2f}" if model_config.backend == "onnx_gfpgan" else ""
+    run_key = f"{image_hash}:{selected_model_key}{strength_tag}"
 
     st.info(
         f"**{source_label}:** `{source_name}` &nbsp;|&nbsp; "
@@ -403,19 +435,19 @@ def main() -> None:
     )
 
     if (
-        selected_model_key in ("realesrgan_x4plus", "edsr_x4")
+        selected_model_key in ("realesrgan_gfpgan_x4", "realesrgan_x4plus", "edsr_x4")
         and max(orig_stats["width"], orig_stats["height"]) > HEAVY_MODEL_WARN_PX
     ):
         st.warning(
-            f"**{model_config.display_name}** is a deep network and may take longer on CPU "
+            f"**{model_config.display_name}** is a deep pipeline and may take longer on CPU "
             f"for a {orig_stats['dimensions_label']} image. Automatic tiling keeps memory safe, "
-            f"or you can choose **Real-ESRGAN General x4v3** for much faster enhancement."
+            f"or you can choose **Real-ESRGAN General x4v3** for faster results."
         )
 
     if model_config.backend == "opencv_dnn":
         st.caption(
             "Tip: Classic CNN models (`LapSRN`, `EDSR`, `ESPCN`, `FSRCNN`) preserve existing blur "
-            "on real-world photos. Switch to **Real-ESRGAN x4plus** for noticeably sharper clarity."
+            "on real-world photos. Switch to **Real-ESRGAN x4plus + GFPGAN v1.4** for Ultra HD clarity."
         )
 
     col_btn, col_note = st.columns([1.2, 3.8])
@@ -435,25 +467,54 @@ def main() -> None:
         if ensure_model_ready(selected_model_key):
             inf_progress = None
             try:
-                if model_config.backend == "onnx":
+                is_onnx = model_config.backend in ("onnx", "onnx_gfpgan")
+                if is_onnx:
                     inf_progress = st.progress(0.0, text=f"Loading {model_config.filename}...")
 
                 with st.spinner(
-                    f"Loading {model_config.filename} and enhancing image (4×) on CPU..."
+                    f"Enhancing image (4×) with {model_config.display_name} on CPU..."
                 ):
                     loaded_model = get_cached_model(selected_model_key)
 
                     def _on_infer_progress(fraction: float, message: str) -> None:
                         if inf_progress is not None:
-                            inf_progress.progress(fraction, text=message)
+                            # Reserve final 25% of progress bar for GFPGAN when enabled
+                            scaled_f = (
+                                fraction * 0.72
+                                if model_config.backend == "onnx_gfpgan" and fraction <= 1.0
+                                else fraction
+                            )
+                            inf_progress.progress(min(scaled_f, 1.0), text=message)
 
-                    enhanced_image, inference_seconds = enhance_image(
+                    sr_backend = "onnx" if is_onnx else "opencv_dnn"
+                    enhanced_image, sr_seconds = enhance_image(
                         original_image,
                         loaded_model,
                         scale=model_config.scale,
-                        backend=model_config.backend,
+                        backend=sr_backend,
                         progress_callback=_on_infer_progress if inf_progress is not None else None,
                     )
+
+                    faces_restored = 0
+                    gfp_seconds = 0.0
+                    if model_config.backend == "onnx_gfpgan":
+                        gfpgan_sess = get_cached_gfpgan()
+                        t_gfp = time.perf_counter()
+
+                        def _on_face_progress(fraction: float, message: str) -> None:
+                            if inf_progress is not None:
+                                inf_progress.progress(min(fraction, 1.0), text=message)
+
+                        enhanced_image, faces_restored = restore_faces_gfpgan(
+                            enhanced_image,
+                            get_aux_path("yunet"),
+                            gfpgan_sess,
+                            strength=face_strength,
+                            progress_callback=_on_face_progress,
+                        )
+                        gfp_seconds = time.perf_counter() - t_gfp
+
+                    total_seconds = sr_seconds + gfp_seconds
                     bicubic_baseline = bicubic_upscale(original_image, scale=model_config.scale)
                     baseline_sharpness = measure_sharpness(bicubic_baseline)
                     enhanced_sharpness = measure_sharpness(enhanced_image)
@@ -474,9 +535,10 @@ def main() -> None:
                     "enh_stats": get_image_stats(enhanced_image),
                     "baseline_sharpness": baseline_sharpness,
                     "enhanced_sharpness": enhanced_sharpness,
+                    "faces_restored": faces_restored,
                     "input_size_str": input_size_str,
                     "output_png_bytes": png_bytes,
-                    "inference_seconds": inference_seconds,
+                    "inference_seconds": total_seconds,
                 }
             except Exception as exc:
                 if inf_progress is not None:
@@ -498,8 +560,8 @@ def main() -> None:
         base_sharp = stored["baseline_sharpness"]
         enh_sharp = stored["enhanced_sharpness"]
         sharp_ratio = (enh_sharp / base_sharp) if base_sharp > 1e-6 else 1.0
+        faces_restored = stored.get("faces_restored", 0)
 
-        # Summary metrics row
         m1, m2, m3, m4 = st.columns(4)
         with m1:
             render_metric_card(
@@ -520,15 +582,19 @@ def main() -> None:
                 f"{sharp_ratio:.1f}× sharper than bicubic",
             )
         with m4:
+            note_text = (
+                f"{faces_restored} face(s) restored · CPU"
+                if stored["model_key"] == "realesrgan_gfpgan_x4"
+                else "CPU execution time"
+            )
             render_metric_card(
                 "Inference Time",
                 f"{inference_seconds:.2f} s",
-                "CPU execution time",
+                note_text,
             )
 
         st.markdown("<div style='height:0.9rem;'></div>", unsafe_allow_html=True)
 
-        # Side-by-side original and enhanced display
         left_col, right_col = st.columns(2, gap="medium")
         with left_col:
             st.markdown(
@@ -549,11 +615,12 @@ def main() -> None:
                 '<div class="image-panel-title">Enhanced Image (4× Deep Learning)</div>',
                 unsafe_allow_html=True,
             )
+            face_info = f" | Faces Restored: {faces_restored}" if faces_restored > 0 else ""
             st.image(
                 enh_image,
                 caption=(
                     f"Enhanced: {enh_stats['dimensions_label']} | "
-                    f"Model: {stored['model_name']} | PNG Size: {output_size_str}"
+                    f"Model: {stored['model_name']}{face_info} | PNG: {output_size_str}"
                 ),
                 width="stretch",
             )
@@ -597,10 +664,15 @@ def main() -> None:
             mime="image/png",
             type="primary",
         )
+        face_msg = (
+            f" and restored **{faces_restored} face(s)** with GFPGAN v1.4"
+            if faces_restored > 0
+            else ""
+        )
         st.success(
             f"Enhancement complete in **{inference_seconds:.2f} seconds** — "
             f"upscaled from **{orig_stats['dimensions_label']}** to "
-            f"**{enh_stats['dimensions_label']}** using **{stored['model_name']}** "
+            f"**{enh_stats['dimensions_label']}**{face_msg} "
             f"({sharp_ratio:.1f}× sharper edges than bicubic)."
         )
     else:
@@ -643,8 +715,9 @@ def main() -> None:
 
     render_model_comparison_expander()
     st.markdown(
-        '<div class="footer-note">Built with Python, Streamlit, ONNX Runtime (Real-ESRGAN), '
-        "OpenCV DNN SuperRes, NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
+        '<div class="footer-note">Built with Python, Streamlit, ONNX Runtime '
+        "(Real-ESRGAN &amp; GFPGAN v1.4), OpenCV, NumPy, and Pillow &middot; "
+        "Genuine 4&times; Deep-Learning CPU Inference</div>",
         unsafe_allow_html=True,
     )
 
