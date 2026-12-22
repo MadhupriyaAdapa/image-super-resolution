@@ -12,6 +12,7 @@ ENV/
 
 # Downloaded pretrained model weights (auto-downloaded at runtime)
 models/weights/*.pb
+models/weights/*.onnx
 models/weights/*.tmp
 
 # Streamlit local secrets

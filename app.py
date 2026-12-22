@@ -1,8 +1,9 @@
 """Enhancement of Low-Resolution Images Using Deep Learning.
 
 A classic, CPU-friendly Streamlit web application that performs genuine 4x
-single-image super-resolution using pretrained OpenCV DNN SuperRes models
-(LapSRN, EDSR, ESPCN, and FSRCNN).
+single-image super-resolution using:
+- Real-ESRGAN ONNX models (blind real-world SR that removes blur & artifacts)
+- OpenCV DNN SuperRes CNN models (LapSRN, EDSR, ESPCN, FSRCNN baselines)
 """
 
 from __future__ import annotations
@@ -28,12 +29,13 @@ from utils import (
     format_file_size,
     get_image_stats,
     image_to_png_bytes,
+    measure_sharpness,
     validate_and_load_image,
 )
 
 SAMPLE_DIR = Path(__file__).resolve().parent / "sample_images"
-DEFAULT_MODEL_KEY = "lapsrn_x4"
-EDSR_SLOW_THRESHOLD_PX = 350
+DEFAULT_MODEL_KEY = "realesrgan_x4plus"
+HEAVY_MODEL_WARN_PX = 384
 
 
 # ---------------------------------------------------------------------------
@@ -99,20 +101,20 @@ def inject_custom_css() -> None:
                 padding: 0.75rem 1rem;
             }
             .metric-label {
-                font-size: 0.75rem;
+                font-size: 0.73rem;
                 text-transform: uppercase;
                 letter-spacing: 0.05em;
                 color: #627d98;
                 font-weight: 600;
             }
             .metric-value {
-                font-size: 1.25rem;
+                font-size: 1.18rem;
                 font-weight: 700;
                 color: #102a43;
                 margin-top: 0.15rem;
             }
             .metric-note {
-                font-size: 0.78rem;
+                font-size: 0.76rem;
                 color: #627d98;
                 margin-top: 0.1rem;
             }
@@ -140,7 +142,7 @@ def inject_custom_css() -> None:
 
 @st.cache_resource(show_spinner=False)
 def get_cached_model(model_key: str):
-    """Cache the loaded OpenCV DNN SuperRes model across Streamlit reruns."""
+    """Cache the loaded ONNX Runtime or OpenCV DNN model across Streamlit reruns."""
     return load_superres_model(model_key)
 
 
@@ -199,8 +201,8 @@ def render_header() -> None:
             <div class="app-kicker">Final-Year Major Project &middot; Computer Vision &amp; Deep Learning</div>
             <h1 class="app-title">Enhancement of Low-Resolution Images Using Deep Learning</h1>
             <p class="app-subtitle">
-                Upload a low-resolution JPG, JPEG, or PNG image and upscale it by 4&times; using
-                genuine pretrained convolutional neural network models on CPU.
+                Upload a low-resolution or blurry JPG, JPEG, or PNG image and restore it by
+                4&times; using genuine pretrained deep-learning models (Real-ESRGAN &amp; classic CNNs) on CPU.
             </p>
         </div>
         """,
@@ -221,20 +223,24 @@ def render_sidebar() -> tuple[str, bool, Optional[Path]]:
             index=default_index,
             format_func=lambda key: MODEL_REGISTRY[key].display_name,
             help=(
-                "All models perform genuine 4x neural-network super-resolution "
-                "using OpenCV DNN SuperRes on CPU."
+                "For blurry, compressed, or real-world photos, use Real-ESRGAN x4plus "
+                "(best clarity) or Real-ESRGAN General x4v3 (fast). Classic CNN models "
+                "(LapSRN, EDSR, ESPCN, FSRCNN) work best on clean, unblurred inputs."
             ),
         )
 
         config = MODEL_REGISTRY[selected_model_key]
         downloaded = is_model_downloaded(selected_model_key)
         status_text = "Downloaded locally" if downloaded else "Will auto-download on run"
+        runtime_label = "ONNX Runtime (CPU)" if config.backend == "onnx" else "OpenCV DNN (CPU)"
 
         st.markdown(
             f"""
             <div class="info-card">
                 <strong>Model Details</strong><br>
-                <span style="font-size:0.86rem; color:#334e68;">
+                <span style="font-size:0.85rem; color:#334e68;">
+                <b>Type:</b> {config.category}<br>
+                <b>Runtime:</b> {runtime_label}<br>
                 <b>Paper:</b> {config.paper_ref}<br>
                 <b>Scale Factor:</b> {config.scale}&times;<br>
                 <b>Speed (CPU):</b> {config.speed_label}<br>
@@ -242,7 +248,7 @@ def render_sidebar() -> tuple[str, bool, Optional[Path]]:
                 <b>Weights Size:</b> {config.approx_size_label}<br>
                 <b>Status:</b> {status_text}
                 </span>
-                <p style="font-size:0.83rem; color:#486581; margin:0.6rem 0 0 0;">
+                <p style="font-size:0.82rem; color:#486581; margin:0.6rem 0 0 0;">
                 {config.description}
                 </p>
             </div>
@@ -283,9 +289,10 @@ def render_sidebar() -> tuple[str, bool, Optional[Path]]:
             f"- **Max file size:** {MAX_FILE_SIZE_MB} MB\n"
             f"- **Dimensions:** {MIN_INPUT_DIMENSION}×{MIN_INPUT_DIMENSION} px "
             f"to {MAX_INPUT_DIMENSION}×{MAX_INPUT_DIMENSION} px\n"
-            f"- **Runtime:** CPU-only (first run downloads weights automatically)\n"
-            f"- **Tip:** For large images (> {EDSR_SLOW_THRESHOLD_PX} px), "
-            f"LapSRN, ESPCN, or FSRCNN run much faster than EDSR on CPU."
+            f"- **Blurry photos?** Choose **Real-ESRGAN x4plus** (default) for crisp edges "
+            f"or **Real-ESRGAN General x4v3** for fast enhancement.\n"
+            f"- **Large images (> {HEAVY_MODEL_WARN_PX} px):** ONNX tiling runs automatically "
+            f"to keep CPU memory safe."
         )
 
     return selected_model_key, show_bicubic, selected_sample
@@ -297,7 +304,8 @@ def render_model_comparison_expander() -> None:
         rows = [
             {
                 "Model": cfg.display_name,
-                "Scale": f"{cfg.scale}x",
+                "Category": cfg.category,
+                "Backend": "ONNX Runtime" if cfg.backend == "onnx" else "OpenCV DNN",
                 "Weight File": cfg.filename,
                 "Size": cfg.approx_size_label,
                 "CPU Speed": cfg.speed_label,
@@ -308,10 +316,11 @@ def render_model_comparison_expander() -> None:
         ]
         st.table(rows)
         st.caption(
-            "Weights are sourced from official OpenCV DNN SuperRes repositories "
-            "(Saafke/EDSR_Tensorflow, Saafke/FSRCNN_Tensorflow, "
-            "fannymonori/TF-ESPCN, and fannymonori/TF-LapSRN). "
-            "No bicubic or bilinear resizing is used as the model."
+            "Why does Real-ESRGAN look much clearer than LapSRN/EDSR on blurry photos? "
+            "Classic CNN models (LapSRN, EDSR, ESPCN, FSRCNN) were trained only on clean, "
+            "bicubic-downsampled images using pixel L1/L2 loss, so they preserve existing blur. "
+            "Real-ESRGAN was trained with realistic blur, noise, and JPEG degradation plus "
+            "perceptual GAN loss to reconstruct sharp edges and clean textures."
         )
 
 
@@ -333,7 +342,6 @@ def main() -> None:
         ),
     )
 
-    # Determine image source: user upload takes priority over sidebar sample
     source_bytes: Optional[bytes] = None
     source_name: Optional[str] = None
     source_label: str = ""
@@ -358,7 +366,7 @@ def main() -> None:
                 <strong>Getting Started</strong>
                 <ol style="margin:0.45rem 0 0.1rem 0; color:#334e68; font-size:0.93rem;">
                     <li>Upload a low-resolution JPG, JPEG, or PNG image above (or pick a sample image from the sidebar).</li>
-                    <li>Select a pretrained 4&times; deep-learning model in the sidebar (default: <b>LapSRN</b>).</li>
+                    <li>Keep <b>Real-ESRGAN x4plus</b> selected for maximum clarity on blurry photos, or switch models in the sidebar.</li>
                     <li>Click <b>Enhance Image (4&times;)</b> to run super-resolution on CPU and download the PNG result.</li>
                 </ol>
             </div>
@@ -367,13 +375,12 @@ def main() -> None:
         )
         render_model_comparison_expander()
         st.markdown(
-            '<div class="footer-note">Built with Python, Streamlit, OpenCV DNN SuperRes, '
-            "NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
+            '<div class="footer-note">Built with Python, Streamlit, ONNX Runtime (Real-ESRGAN), '
+            "OpenCV DNN SuperRes, NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
             unsafe_allow_html=True,
         )
         return
 
-    # Validate and decode input image
     try:
         original_image = validate_and_load_image(source_bytes, source_name)
     except ValueError as exc:
@@ -386,7 +393,6 @@ def main() -> None:
     expected_w = orig_stats["width"] * model_config.scale
     expected_h = orig_stats["height"] * model_config.scale
 
-    # Build a unique cache key for the current image + model combination
     image_hash = hashlib.sha256(source_bytes).hexdigest()[:16]
     run_key = f"{image_hash}:{selected_model_key}"
 
@@ -396,11 +402,20 @@ def main() -> None:
         f"**Target 4× output:** {expected_w} × {expected_h} px"
     )
 
-    if selected_model_key == "edsr_x4" and max(orig_stats["width"], orig_stats["height"]) > EDSR_SLOW_THRESHOLD_PX:
+    if (
+        selected_model_key in ("realesrgan_x4plus", "edsr_x4")
+        and max(orig_stats["width"], orig_stats["height"]) > HEAVY_MODEL_WARN_PX
+    ):
         st.warning(
-            f"**EDSR (4×)** is a deep residual network and may take a noticeable amount of time "
-            f"on CPU for a {orig_stats['dimensions_label']} image. For faster results, consider "
-            f"switching to **LapSRN (4×)**, **ESPCN (4×)**, or **FSRCNN (4×)** in the sidebar."
+            f"**{model_config.display_name}** is a deep network and may take longer on CPU "
+            f"for a {orig_stats['dimensions_label']} image. Automatic tiling keeps memory safe, "
+            f"or you can choose **Real-ESRGAN General x4v3** for much faster enhancement."
+        )
+
+    if model_config.backend == "opencv_dnn":
+        st.caption(
+            "Tip: Classic CNN models (`LapSRN`, `EDSR`, `ESPCN`, `FSRCNN`) preserve existing blur "
+            "on real-world photos. Switch to **Real-ESRGAN x4plus** for noticeably sharper clarity."
         )
 
     col_btn, col_note = st.columns([1.2, 3.8])
@@ -418,17 +433,34 @@ def main() -> None:
 
     if enhance_clicked:
         if ensure_model_ready(selected_model_key):
+            inf_progress = None
             try:
+                if model_config.backend == "onnx":
+                    inf_progress = st.progress(0.0, text=f"Loading {model_config.filename}...")
+
                 with st.spinner(
                     f"Loading {model_config.filename} and enhancing image (4×) on CPU..."
                 ):
-                    sr_model = get_cached_model(selected_model_key)
+                    loaded_model = get_cached_model(selected_model_key)
+
+                    def _on_infer_progress(fraction: float, message: str) -> None:
+                        if inf_progress is not None:
+                            inf_progress.progress(fraction, text=message)
+
                     enhanced_image, inference_seconds = enhance_image(
                         original_image,
-                        sr_model,
+                        loaded_model,
                         scale=model_config.scale,
+                        backend=model_config.backend,
+                        progress_callback=_on_infer_progress if inf_progress is not None else None,
                     )
+                    bicubic_baseline = bicubic_upscale(original_image, scale=model_config.scale)
+                    baseline_sharpness = measure_sharpness(bicubic_baseline)
+                    enhanced_sharpness = measure_sharpness(enhanced_image)
                     png_bytes = image_to_png_bytes(enhanced_image)
+
+                if inf_progress is not None:
+                    inf_progress.empty()
 
                 st.session_state["last_result"] = {
                     "run_key": run_key,
@@ -437,13 +469,18 @@ def main() -> None:
                     "model_key": selected_model_key,
                     "original_image": original_image,
                     "enhanced_image": enhanced_image,
+                    "bicubic_image": bicubic_baseline,
                     "orig_stats": orig_stats,
                     "enh_stats": get_image_stats(enhanced_image),
+                    "baseline_sharpness": baseline_sharpness,
+                    "enhanced_sharpness": enhanced_sharpness,
                     "input_size_str": input_size_str,
                     "output_png_bytes": png_bytes,
                     "inference_seconds": inference_seconds,
                 }
             except Exception as exc:
+                if inf_progress is not None:
+                    inf_progress.empty()
                 st.error(f"Enhancement failed: {exc}")
                 return
 
@@ -458,6 +495,9 @@ def main() -> None:
         inference_seconds = stored["inference_seconds"]
         output_png_bytes = stored["output_png_bytes"]
         output_size_str = format_file_size(len(output_png_bytes))
+        base_sharp = stored["baseline_sharpness"]
+        enh_sharp = stored["enhanced_sharpness"]
+        sharp_ratio = (enh_sharp / base_sharp) if base_sharp > 1e-6 else 1.0
 
         # Summary metrics row
         m1, m2, m3, m4 = st.columns(4)
@@ -471,13 +511,13 @@ def main() -> None:
             render_metric_card(
                 "Enhanced Dimensions",
                 enh_stats["dimensions_label"],
-                f"{enh_stats['megapixels']:.2f} MP · {output_size_str}",
+                f"{enh_stats['megapixels']:.2f} MP · {output_size_str} (4×)",
             )
         with m3:
             render_metric_card(
-                "Scale Factor",
-                "4× (16× pixels)",
-                stored["model_name"].split("—")[0].strip(),
+                "Edge Sharpness",
+                f"{enh_sharp:.1f} vs {base_sharp:.1f}",
+                f"{sharp_ratio:.1f}× sharper than bicubic",
             )
         with m4:
             render_metric_card(
@@ -518,30 +558,34 @@ def main() -> None:
                 width="stretch",
             )
 
-        # Optional classical bicubic comparison baseline
         if show_bicubic:
             st.markdown("<div style='height:0.75rem;'></div>", unsafe_allow_html=True)
             with st.expander("Classical Baseline Comparison: Bicubic vs. Deep Learning", expanded=True):
-                bicubic_img = bicubic_upscale(original_image, scale=model_config.scale)
+                bicubic_img = stored["bicubic_image"]
                 b_col, d_col = st.columns(2, gap="medium")
                 with b_col:
                     st.image(
                         bicubic_img,
-                        caption=f"Bicubic Interpolation Baseline ({enh_stats['dimensions_label']})",
+                        caption=(
+                            f"Bicubic Baseline ({enh_stats['dimensions_label']}) "
+                            f"| Sharpness: {base_sharp:.1f}"
+                        ),
                         width="stretch",
                     )
                 with d_col:
                     st.image(
                         enh_image,
-                        caption=f"Deep-Learning Output — {stored['model_name']}",
+                        caption=(
+                            f"Deep Learning — {stored['model_name']} "
+                            f"| Sharpness: {enh_sharp:.1f}"
+                        ),
                         width="stretch",
                     )
                 st.caption(
-                    "Note: Bicubic interpolation is shown strictly as a traditional baseline "
-                    "to highlight differences against the neural-network model."
+                    "Note: Sharpness is measured by Laplacian variance at the same output resolution "
+                    "(higher = crisper edges). Bicubic interpolation is shown strictly as a baseline."
                 )
 
-        # Download button
         st.markdown("<div style='height:0.75rem;'></div>", unsafe_allow_html=True)
         stem = Path(source_name).stem
         download_filename = f"{stem}_{selected_model_key}_enhanced.png"
@@ -556,10 +600,10 @@ def main() -> None:
         st.success(
             f"Enhancement complete in **{inference_seconds:.2f} seconds** — "
             f"upscaled from **{orig_stats['dimensions_label']}** to "
-            f"**{enh_stats['dimensions_label']}** using **{stored['model_name']}**."
+            f"**{enh_stats['dimensions_label']}** using **{stored['model_name']}** "
+            f"({sharp_ratio:.1f}× sharper edges than bicubic)."
         )
     else:
-        # Preview uploaded image before enhancement is triggered
         left_col, right_col = st.columns(2, gap="medium")
         with left_col:
             st.markdown(
@@ -599,8 +643,8 @@ def main() -> None:
 
     render_model_comparison_expander()
     st.markdown(
-        '<div class="footer-note">Built with Python, Streamlit, OpenCV DNN SuperRes, '
-        "NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
+        '<div class="footer-note">Built with Python, Streamlit, ONNX Runtime (Real-ESRGAN), '
+        "OpenCV DNN SuperRes, NumPy, and Pillow &middot; Genuine 4&times; Deep-Learning CPU Inference</div>",
         unsafe_allow_html=True,
     )
 

@@ -10,6 +10,7 @@ from .image_utils import (
     format_file_size,
     get_image_stats,
     image_to_png_bytes,
+    measure_sharpness,
     validate_and_load_image,
 )
 
@@ -23,5 +24,6 @@ __all__ = [
     "format_file_size",
     "get_image_stats",
     "image_to_png_bytes",
+    "measure_sharpness",
     "validate_and_load_image",
 ]

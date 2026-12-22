@@ -1,22 +1,25 @@
 """Download, verify, and load genuine pretrained 4x super-resolution models.
 
-Uses OpenCV's DNN Super-Resolution module (cv2.dnn_superres) with official
-pretrained TensorFlow frozen graph (.pb) weights from verified repositories.
-All inference runs natively on CPU without requiring PyTorch or a GPU.
+Supports two lightweight, CPU-only deep-learning backends:
+1. ONNX Runtime (Real-ESRGAN blind real-world SR): removes blur, noise, and
+   JPEG compression artifacts while reconstructing crisp 4x details.
+2. OpenCV DNN SuperRes (classic CNN SR: LapSRN, EDSR, ESPCN, FSRCNN): fast
+   PSNR-oriented baselines best suited for clean, unblurred low-res images.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import cv2
+import onnxruntime as ort
 import requests
 
 WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
 DOWNLOAD_CHUNK_SIZE = 1024 * 64  # 64 KB
-DOWNLOAD_TIMEOUT_SECONDS = 120
+DOWNLOAD_TIMEOUT_SECONDS = 180
 
 
 @dataclass(frozen=True)
@@ -25,7 +28,9 @@ class ModelConfig:
 
     key: str
     display_name: str
-    opencv_algo: str
+    backend: str  # "onnx" or "opencv_dnn"
+    opencv_algo: str  # Used only when backend == "opencv_dnn"
+    category: str
     scale: int
     filename: str
     url: str
@@ -37,85 +42,128 @@ class ModelConfig:
     description: str
 
 
-# Verified official OpenCV GSoC 2019 DNN SuperRes model repositories
+# Verified official repositories (Hugging Face ONNX exports + OpenCV GSoC 2019 .pb)
 MODEL_REGISTRY: dict[str, ModelConfig] = {
+    "realesrgan_x4plus": ModelConfig(
+        key="realesrgan_x4plus",
+        display_name="Real-ESRGAN x4plus — Best Clarity (Recommended)",
+        backend="onnx",
+        opencv_algo="",
+        category="Blind Real-World SR (GAN)",
+        scale=4,
+        filename="real_esrgan_x4.onnx",
+        url="https://huggingface.co/SceneWorks/real-esrgan-onnx/resolve/main/real_esrgan_x4.onnx",
+        approx_size_label="64.0 MB",
+        min_valid_bytes=40_000_000,
+        speed_label="Moderate on CPU",
+        quality_label="Highest (Sharp & Clean)",
+        paper_ref="Wang et al., ICCVW 2021",
+        description=(
+            "23-block RRDBNet GAN trained on real-world degradations (blur, noise, "
+            "and JPEG compression). Produces dramatically sharper, clearer edges "
+            "and textures on real blurry photos compared to classical CNNs."
+        ),
+    ),
+    "realesr_general_x4v3": ModelConfig(
+        key="realesr_general_x4v3",
+        display_name="Real-ESRGAN General x4v3 — Fast & Sharp",
+        backend="onnx",
+        opencv_algo="",
+        category="Blind Real-World SR (Compact)",
+        scale=4,
+        filename="realesr-general-x4v3.onnx",
+        url="https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx",
+        approx_size_label="4.6 MB",
+        min_valid_bytes=3_000_000,
+        speed_label="Very Fast",
+        quality_label="Very High (Balanced)",
+        paper_ref="Wang et al., Real-ESRGAN v0.2.5",
+        description=(
+            "Compact SRVGGNetCompact architecture trained for real-world photos "
+            "and compressed JPEGs. Removes light blur and artifacts rapidly on CPU."
+        ),
+    ),
     "lapsrn_x4": ModelConfig(
         key="lapsrn_x4",
-        display_name="LapSRN (4x) — Balanced",
+        display_name="LapSRN (4x) — Classic CNN",
+        backend="opencv_dnn",
         opencv_algo="lapsrn",
+        category="Classic CNN Baseline",
         scale=4,
         filename="LapSRN_x4.pb",
         url="https://github.com/fannymonori/TF-LapSRN/raw/master/export/LapSRN_x4.pb",
         approx_size_label="2.6 MB",
         min_valid_bytes=500_000,
         speed_label="Fast",
-        quality_label="High",
+        quality_label="Clean Inputs Only",
         paper_ref="Lai et al., CVPR 2017",
         description=(
-            "Laplacian Pyramid Super-Resolution Network progressively reconstructs "
-            "high-frequency residual details across pyramid levels. Offers a strong "
-            "balance between visual quality and CPU speed."
+            "Laplacian Pyramid CNN trained on clean bicubic-downsampled images. "
+            "Good classic baseline, though it preserves blur in real blurry photos."
         ),
     ),
     "edsr_x4": ModelConfig(
         key="edsr_x4",
-        display_name="EDSR (4x) — Highest Quality",
+        display_name="EDSR (4x) — Classic Deep CNN",
+        backend="opencv_dnn",
         opencv_algo="edsr",
+        category="Classic CNN Baseline",
         scale=4,
         filename="EDSR_x4.pb",
         url="https://github.com/Saafke/EDSR_Tensorflow/raw/master/models/EDSR_x4.pb",
         approx_size_label="36.8 MB",
         min_valid_bytes=10_000_000,
         speed_label="Slower on CPU",
-        quality_label="Highest",
+        quality_label="Clean Inputs Only",
         paper_ref="Lim et al., CVPRW 2017",
         description=(
-            "Enhanced Deep Residual Network removes redundant batch-normalization "
-            "layers and uses deep residual blocks trained on DIV2K for sharper, "
-            "more accurate textures. Recommended for smaller images on CPU."
+            "Enhanced Deep Residual Network trained on DIV2K clean pairs. Strong "
+            "academic CNN baseline, though it cannot remove existing blur or JPEG noise."
         ),
     ),
     "espcn_x4": ModelConfig(
         key="espcn_x4",
-        display_name="ESPCN (4x) — Fast",
+        display_name="ESPCN (4x) — Classic Fast CNN",
+        backend="opencv_dnn",
         opencv_algo="espcn",
+        category="Classic CNN Baseline",
         scale=4,
         filename="ESPCN_x4.pb",
         url="https://github.com/fannymonori/TF-ESPCN/raw/master/export/ESPCN_x4.pb",
         approx_size_label="98 KB",
         min_valid_bytes=50_000,
-        speed_label="Very Fast",
-        quality_label="Good",
+        speed_label="Ultra Fast",
+        quality_label="Clean Inputs Only",
         paper_ref="Shi et al., CVPR 2016",
         description=(
-            "Efficient Sub-Pixel Convolutional Neural Network operates in "
-            "low-resolution feature space and performs upscaling only at the final "
-            "sub-pixel shuffle layer for rapid CPU inference."
+            "Efficient Sub-Pixel CNN that performs upscaling at the final shuffle "
+            "layer for instant CPU demos and baseline comparison."
         ),
     ),
     "fsrcnn_x4": ModelConfig(
         key="fsrcnn_x4",
-        display_name="FSRCNN (4x) — Ultra Fast",
+        display_name="FSRCNN (4x) — Classic Ultra-Fast CNN",
+        backend="opencv_dnn",
         opencv_algo="fsrcnn",
+        category="Classic CNN Baseline",
         scale=4,
         filename="FSRCNN_x4.pb",
         url="https://github.com/Saafke/FSRCNN_Tensorflow/raw/master/models/FSRCNN_x4.pb",
         approx_size_label="41 KB",
         min_valid_bytes=20_000,
         speed_label="Ultra Fast",
-        quality_label="Good",
+        quality_label="Clean Inputs Only",
         paper_ref="Dong et al., ECCV 2016",
         description=(
-            "Fast Super-Resolution Convolutional Neural Network uses a compact "
-            "hourglass CNN with a learned deconvolution layer to reconstruct 4x "
-            "images in minimal time on CPU."
+            "Compact hourglass CNN with a learned deconvolution layer for "
+            "minimal-latency 4x CPU baseline comparison."
         ),
     ),
 }
 
 
 def get_model_path(model_key: str) -> Path:
-    """Return the local filesystem path for a model's .pb weight file."""
+    """Return the local filesystem path for a model's weight file."""
     if model_key not in MODEL_REGISTRY:
         raise ValueError(f"Unknown model key: {model_key!r}")
     return WEIGHTS_DIR / MODEL_REGISTRY[model_key].filename
@@ -137,7 +185,7 @@ def download_model_weights(
     """Download pretrained model weights if missing or incomplete.
 
     Streams to a temporary file and renames atomically once validated so
-    interrupted downloads never leave corrupted .pb files behind.
+    interrupted downloads never leave corrupted weight files behind.
     """
     if model_key not in MODEL_REGISTRY:
         raise ValueError(f"Unknown model key: {model_key!r}")
@@ -149,11 +197,10 @@ def download_model_weights(
     if is_model_downloaded(model_key):
         return target_path
 
-    # Remove stale or truncated file before downloading fresh weights
     if target_path.exists():
         target_path.unlink()
 
-    temp_path = target_path.with_suffix(".pb.tmp")
+    temp_path = target_path.with_name(f"{target_path.name}.tmp")
     if temp_path.exists():
         temp_path.unlink()
 
@@ -219,14 +266,8 @@ def download_model_weights(
         ) from exc
 
 
-def load_superres_model(model_key: str):
-    """Load and configure an OpenCV DNN Super-Resolution model for CPU inference."""
-    if not hasattr(cv2, "dnn_superres"):
-        raise RuntimeError(
-            "OpenCV DNN Super-Resolution module (cv2.dnn_superres) is not available. "
-            "Please install 'opencv-contrib-python-headless' instead of 'opencv-python'."
-        )
-
+def load_superres_model(model_key: str) -> Any:
+    """Load and configure a pretrained 4x model for CPU inference."""
     if model_key not in MODEL_REGISTRY:
         raise ValueError(f"Unknown model key: {model_key!r}")
 
@@ -236,11 +277,34 @@ def load_superres_model(model_key: str):
     if not is_model_downloaded(model_key):
         download_model_weights(model_key)
 
+    if config.backend == "onnx":
+        try:
+            sess_opts = ort.SessionOptions()
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            session = ort.InferenceSession(
+                str(model_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+            return session
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not initialize ONNX model '{config.display_name}' from "
+                f"{model_path}. If the file is corrupted, delete it and reload. "
+                f"Details: {exc}"
+            ) from exc
+
+    # OpenCV DNN SuperRes backend
+    if not hasattr(cv2, "dnn_superres"):
+        raise RuntimeError(
+            "OpenCV DNN Super-Resolution module (cv2.dnn_superres) is not available. "
+            "Please install 'opencv-contrib-python-headless>=4.10.0.84,<5.0.0'."
+        )
+
     try:
         sr = cv2.dnn_superres.DnnSuperResImpl_create()
         sr.readModel(str(model_path))
         sr.setModel(config.opencv_algo, config.scale)
-        # Explicitly prefer CPU backend/target when supported by the OpenCV build
         if hasattr(sr, "setPreferableBackend") and hasattr(sr, "setPreferableTarget"):
             sr.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
             sr.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)

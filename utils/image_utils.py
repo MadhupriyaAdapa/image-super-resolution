@@ -1,11 +1,12 @@
-"""Image processing utilities built with Pillow, NumPy, and OpenCV."""
+"""Image processing utilities built with Pillow, NumPy, OpenCV, and ONNX Runtime."""
 
 from __future__ import annotations
 
 import io
+import math
 import time
 from pathlib import Path
-from typing import Any, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -18,6 +19,9 @@ MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MIN_INPUT_DIMENSION = 16
 MAX_INPUT_DIMENSION = 1024
 
+DEFAULT_ONNX_TILE_SIZE = 256
+DEFAULT_ONNX_TILE_PAD = 16
+
 
 def validate_and_load_image(
     file_bytes: bytes,
@@ -26,10 +30,7 @@ def validate_and_load_image(
     min_dim: int = MIN_INPUT_DIMENSION,
     max_dim: int = MAX_INPUT_DIMENSION,
 ) -> Image.Image:
-    """Validate uploaded bytes and return a properly oriented Pillow Image.
-
-    Raises ValueError with a beginner-friendly message when validation fails.
-    """
+    """Validate uploaded bytes and return a properly oriented Pillow Image."""
     if not file_bytes:
         raise ValueError("The uploaded file is empty. Please choose a valid image.")
 
@@ -46,7 +47,6 @@ def validate_and_load_image(
             f"Maximum allowed size is {MAX_FILE_SIZE_MB} MB."
         )
 
-    # First pass: verify file integrity without decoding full pixel buffer
     try:
         with Image.open(io.BytesIO(file_bytes)) as check_img:
             img_format = (check_img.format or "").upper()
@@ -63,7 +63,6 @@ def validate_and_load_image(
             "Please upload a genuine JPG, JPEG, or PNG file."
         )
 
-    # Second pass: load pixel data and normalize EXIF orientation
     try:
         with Image.open(io.BytesIO(file_bytes)) as loaded_img:
             loaded_img.load()
@@ -87,10 +86,7 @@ def validate_and_load_image(
             "does not exhaust memory or stall CPU inference."
         )
 
-    # Convert paletted / unusual modes to clean RGB or RGBA
-    if image.mode in ("P", "PA"):
-        image = image.convert("RGBA")
-    elif image.mode == "LA":
+    if image.mode in ("P", "PA", "LA"):
         image = image.convert("RGBA")
     elif image.mode not in ("RGB", "RGBA", "L"):
         image = image.convert("RGB")
@@ -98,16 +94,94 @@ def validate_and_load_image(
     return image
 
 
+def _run_onnx_tiled(
+    rgb_np: np.ndarray,
+    session: Any,
+    scale: int = 4,
+    tile_size: int = DEFAULT_ONNX_TILE_SIZE,
+    tile_pad: int = DEFAULT_ONNX_TILE_PAD,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> np.ndarray:
+    """Run an NCHW float32 [0, 1] ONNX super-resolution model with seamless tiling.
+
+    Tiling prevents CPU RAM spikes on larger images while tile_pad eliminates
+    boundary artifacts between neighboring tiles.
+    """
+    input_name = session.get_inputs()[0].name
+    output_name = session.get_outputs()[0].name
+
+    height, width = rgb_np.shape[:2]
+
+    # Single-pass inference when the image fits cleanly in one tile
+    if height <= tile_size and width <= tile_size:
+        if progress_callback:
+            progress_callback(0.15, "Running Real-ESRGAN neural network on CPU...")
+        inp = (rgb_np.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+        out = session.run([output_name], {input_name: inp})[0][0]
+        out_rgb = np.clip(out.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
+        if progress_callback:
+            progress_callback(1.0, "Super-resolution complete.")
+        return out_rgb
+
+    # Overlapping tile-based inference for larger images
+    out_canvas = np.zeros((height * scale, width * scale, 3), dtype=np.uint8)
+    tiles_y = math.ceil(height / tile_size)
+    tiles_x = math.ceil(width / tile_size)
+    total_tiles = tiles_y * tiles_x
+    done = 0
+
+    for ty in range(tiles_y):
+        for tx in range(tiles_x):
+            y_start = ty * tile_size
+            x_start = tx * tile_size
+            y_end = min(y_start + tile_size, height)
+            x_end = min(x_start + tile_size, width)
+
+            # Expand tile with overlap padding clamped to image bounds
+            pad_y_start = max(y_start - tile_pad, 0)
+            pad_x_start = max(x_start - tile_pad, 0)
+            pad_y_end = min(y_end + tile_pad, height)
+            pad_x_end = min(x_end + tile_pad, width)
+
+            tile_rgb = rgb_np[pad_y_start:pad_y_end, pad_x_start:pad_x_end]
+            inp = (tile_rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+            tile_out = session.run([output_name], {input_name: inp})[0][0]
+            tile_out_rgb = np.clip(
+                tile_out.transpose(1, 2, 0) * 255.0, 0, 255
+            ).astype(np.uint8)
+
+            # Crop away overlap padding and stitch into final output canvas
+            crop_top = (y_start - pad_y_start) * scale
+            crop_left = (x_start - pad_x_start) * scale
+            crop_bottom = crop_top + (y_end - y_start) * scale
+            crop_right = crop_left + (x_end - x_start) * scale
+
+            out_canvas[
+                y_start * scale : y_end * scale,
+                x_start * scale : x_end * scale,
+            ] = tile_out_rgb[crop_top:crop_bottom, crop_left:crop_right]
+
+            done += 1
+            if progress_callback:
+                progress_callback(
+                    done / total_tiles,
+                    f"Enhancing image tile {done} of {total_tiles} on CPU...",
+                )
+
+    return out_canvas
+
+
 def enhance_image(
     pil_image: Image.Image,
-    sr_model: Any,
+    model: Any,
     scale: int = 4,
+    backend: str = "opencv_dnn",
+    progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Tuple[Image.Image, float]:
     """Run genuine deep-learning 4x super-resolution on a Pillow Image.
 
-    Converts the image between Pillow (RGB/RGBA/L) and OpenCV (BGR),
-    executes the neural network on CPU, preserves transparency or grayscale
-    mode when present, and returns (enhanced_image, inference_time_seconds).
+    Supports both 'onnx' (Real-ESRGAN) and 'opencv_dnn' (LapSRN, EDSR, ESPCN,
+    FSRCNN) backends. Preserves RGBA transparency and L grayscale modes.
     """
     original_mode = pil_image.mode
     alpha_channel: np.ndarray | None = None
@@ -122,22 +196,30 @@ def enhance_image(
     else:
         rgb_np = np.array(pil_image.convert("RGB"))
 
-    # OpenCV DNN SuperRes expects 3-channel uint8 BGR input
-    bgr_input = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
-
     start_time = time.perf_counter()
-    bgr_output = sr_model.upsample(bgr_input)
+
+    if backend == "onnx":
+        rgb_output = _run_onnx_tiled(
+            rgb_np,
+            model,
+            scale=scale,
+            progress_callback=progress_callback,
+        )
+    else:
+        bgr_input = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
+        bgr_output = model.upsample(bgr_input)
+        if bgr_output is None or bgr_output.size == 0:
+            raise RuntimeError("The super-resolution model returned an empty output.")
+        rgb_output = cv2.cvtColor(bgr_output, cv2.COLOR_BGR2RGB)
+        rgb_output = np.clip(rgb_output, 0, 255).astype(np.uint8)
+
     inference_seconds = time.perf_counter() - start_time
 
-    if bgr_output is None or bgr_output.size == 0:
+    if rgb_output is None or rgb_output.size == 0:
         raise RuntimeError("The super-resolution model returned an empty output.")
-
-    rgb_output = cv2.cvtColor(bgr_output, cv2.COLOR_BGR2RGB)
-    rgb_output = np.clip(rgb_output, 0, 255).astype(np.uint8)
 
     if original_mode == "RGBA" and alpha_channel is not None:
         out_h, out_w = rgb_output.shape[:2]
-        # Resize only the transparency mask to match the DL-upscaled RGB channels
         alpha_resized = cv2.resize(
             alpha_channel,
             (out_w, out_h),
@@ -151,7 +233,6 @@ def enhance_image(
     else:
         enhanced_pil = Image.fromarray(rgb_output, mode="RGB")
 
-    # Sanity verification of 4x scaling
     expected_w, expected_h = pil_image.width * scale, pil_image.height * scale
     if enhanced_pil.size != (expected_w, expected_h):
         raise RuntimeError(
@@ -166,6 +247,13 @@ def bicubic_upscale(pil_image: Image.Image, scale: int = 4) -> Image.Image:
     """Classical bicubic interpolation used strictly as a comparison baseline."""
     target_size = (pil_image.width * scale, pil_image.height * scale)
     return pil_image.resize(target_size, resample=Image.Resampling.BICUBIC)
+
+
+def measure_sharpness(pil_image: Image.Image) -> float:
+    """Compute image sharpness via Laplacian variance (higher = sharper edges)."""
+    rgb_np = np.array(pil_image.convert("RGB"))
+    gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
 def image_to_png_bytes(pil_image: Image.Image) -> bytes:

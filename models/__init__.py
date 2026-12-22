@@ -1,4 +1,4 @@
-"""Model management package for pretrained deep-learning super-resolution models."""
+"""Model management package for pretrained 4x deep-learning super-resolution models."""
 
 from .model_manager import (
     MODEL_REGISTRY,
