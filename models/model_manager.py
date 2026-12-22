@@ -366,9 +366,16 @@ def download_model_weights(
 
 
 def _create_onnx_session(model_path: Path, label: str) -> ort.InferenceSession:
-    """Create an optimized CPU-only ONNX Runtime inference session."""
+    """Create a low-memory CPU-only ONNX Runtime inference session.
+
+    Disabling the CPU memory arena and memory-pattern cache prevents ONNX
+    Runtime from permanently hoarding hundreds of MB of scratch buffers
+    across sequential uploads (critical for Streamlit Community Cloud ~1 GB RAM).
+    """
     try:
         sess_opts = ort.SessionOptions()
+        sess_opts.enable_cpu_mem_arena = False
+        sess_opts.enable_mem_pattern = False
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         return ort.InferenceSession(
             str(model_path),

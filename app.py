@@ -9,6 +9,7 @@ single-image super-resolution and optional HD face restoration using:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import time
 from pathlib import Path
@@ -146,15 +147,9 @@ def inject_custom_css() -> None:
 
 
 @st.cache_resource(show_spinner=False)
-def get_cached_model(model_key: str):
-    """Cache the loaded ONNX Runtime or OpenCV DNN model across Streamlit reruns."""
+def get_cached_opencv_model(model_key: str):
+    """Cache lightweight OpenCV DNN models (tiny RAM footprint)."""
     return load_superres_model(model_key)
-
-
-@st.cache_resource(show_spinner=False)
-def get_cached_gfpgan():
-    """Cache the loaded GFPGAN v1.4 ONNX face-restoration model across reruns."""
-    return load_gfpgan_session()
 
 
 def get_available_sample_images() -> list[Path]:
@@ -428,6 +423,13 @@ def main() -> None:
     strength_tag = f":{face_strength:.2f}" if model_config.backend == "onnx_gfpgan" else ""
     run_key = f"{image_hash}:{selected_model_key}{strength_tag}"
 
+    # Release stale high-res image buffers immediately when user changes input/model
+    prev_stored = st.session_state.get("last_result")
+    if prev_stored is not None and prev_stored.get("run_key") != run_key:
+        st.session_state.pop("last_result", None)
+        del prev_stored
+        gc.collect()
+
     st.info(
         f"**{source_label}:** `{source_name}` &nbsp;|&nbsp; "
         f"**Input dimensions:** {orig_stats['dimensions_label']} ({orig_stats['mode']}, {input_size_str}) &nbsp;|&nbsp; "
@@ -474,11 +476,8 @@ def main() -> None:
                 with st.spinner(
                     f"Enhancing image (4×) with {model_config.display_name} on CPU..."
                 ):
-                    loaded_model = get_cached_model(selected_model_key)
-
                     def _on_infer_progress(fraction: float, message: str) -> None:
                         if inf_progress is not None:
-                            # Reserve final 25% of progress bar for GFPGAN when enabled
                             scaled_f = (
                                 fraction * 0.72
                                 if model_config.backend == "onnx_gfpgan" and fraction <= 1.0
@@ -486,29 +485,43 @@ def main() -> None:
                             )
                             inf_progress.progress(min(scaled_f, 1.0), text=message)
 
+                    # Load ONNX models transiently and free immediately after each stage
+                    # so peak RAM stays well below container limits across multiple uploads.
+                    if is_onnx:
+                        loaded_model = load_superres_model(selected_model_key)
+                    else:
+                        loaded_model = get_cached_opencv_model(selected_model_key)
+
                     sr_backend = "onnx" if is_onnx else "opencv_dnn"
-                    enhanced_image, sr_seconds = enhance_image(
-                        original_image,
-                        loaded_model,
-                        scale=model_config.scale,
-                        backend=sr_backend,
-                        progress_callback=_on_infer_progress if inf_progress is not None else None,
-                    )
+                    try:
+                        enhanced_image, sr_seconds = enhance_image(
+                            original_image,
+                            loaded_model,
+                            scale=model_config.scale,
+                            backend=sr_backend,
+                            progress_callback=_on_infer_progress if inf_progress is not None else None,
+                        )
+                    finally:
+                        if is_onnx:
+                            del loaded_model
+                            gc.collect()
 
                     faces_restored = 0
                     gfp_seconds = 0.0
                     if model_config.backend == "onnx_gfpgan":
-                        gfpgan_sess = get_cached_gfpgan()
                         t_gfp = time.perf_counter()
 
                         def _on_face_progress(fraction: float, message: str) -> None:
                             if inf_progress is not None:
                                 inf_progress.progress(min(fraction, 1.0), text=message)
 
+                        # YuNet checks for faces FIRST; GFPGAN only loads if a face exists
+                        # and is immediately released when done.
                         enhanced_image, faces_restored = restore_faces_gfpgan(
                             enhanced_image,
                             get_aux_path("yunet"),
-                            gfpgan_sess,
+                            gfpgan_session=None,
+                            gfpgan_loader=load_gfpgan_session,
                             strength=face_strength,
                             progress_callback=_on_face_progress,
                         )
@@ -517,8 +530,10 @@ def main() -> None:
                     total_seconds = sr_seconds + gfp_seconds
                     bicubic_baseline = bicubic_upscale(original_image, scale=model_config.scale)
                     baseline_sharpness = measure_sharpness(bicubic_baseline)
+                    del bicubic_baseline
                     enhanced_sharpness = measure_sharpness(enhanced_image)
                     png_bytes = image_to_png_bytes(enhanced_image)
+                    gc.collect()
 
                 if inf_progress is not None:
                     inf_progress.empty()
@@ -528,9 +543,7 @@ def main() -> None:
                     "source_name": source_name,
                     "model_name": model_config.display_name,
                     "model_key": selected_model_key,
-                    "original_image": original_image,
                     "enhanced_image": enhanced_image,
-                    "bicubic_image": bicubic_baseline,
                     "orig_stats": orig_stats,
                     "enh_stats": get_image_stats(enhanced_image),
                     "baseline_sharpness": baseline_sharpness,
@@ -628,7 +641,7 @@ def main() -> None:
         if show_bicubic:
             st.markdown("<div style='height:0.75rem;'></div>", unsafe_allow_html=True)
             with st.expander("Classical Baseline Comparison: Bicubic vs. Deep Learning", expanded=True):
-                bicubic_img = stored["bicubic_image"]
+                bicubic_img = bicubic_upscale(original_image, scale=model_config.scale)
                 b_col, d_col = st.columns(2, gap="medium")
                 with b_col:
                     st.image(
